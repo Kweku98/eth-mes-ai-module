@@ -1,4 +1,4 @@
-"""Multi-Energy System (MES) Sector-Coupled Optimizer using PyPSA."""
+"""Multi-Energy System (MES) & Digital Infrastructure (Data Center) Optimizer."""
 
 import numpy as np
 import pandas as pd
@@ -12,12 +12,12 @@ def run_mes_optimization(
     hp_cap_kw_el: float = 220.0,
     bess_cap_kwh: float = 200.0,
     tes_cap_kwh_th: float = 600.0,
+    dc_it_cap_kw: float = 150.0,
+    dc_waste_heat_recovery: bool = True,
 ) -> dict:
-    """Optimize hourly dispatch of a sector-coupled Electricity + Heat hub."""
-    n_hours = len(forecast_df)
+    """Optimize hourly dispatch of a sector-coupled Electricity + Heat + Data Center hub."""
     snapshots = pd.to_datetime(forecast_df["timestamp"])
 
-    # Select AI-predicted series or ground-truth actuals for benchmarking
     heat_load = (
         forecast_df["pred_heat_kw"].values
         if use_ai_forecast
@@ -29,25 +29,25 @@ def run_mes_optimization(
         else forecast_df["pv_pu"].values
     )
 
-    # Temperature-dependent Heat Pump COP (Carnot-inspired linear approximation)
-    # Higher outdoor temp -> higher COP (clipped between 2.2 and 4.2)
     temp_c = forecast_df["temp_c"].values
     cop_series = np.clip(3.2 + 0.06 * temp_c, 2.2, 4.2)
 
-    # Time-of-Use (ToU) Grid Electricity Tariff (CHF/kWh)
-    # Peak tariff (07:00-20:00): 0.28 CHF/kWh | Off-peak: 0.16 CHF/kWh
     hours = snapshots.dt.hour.values
     grid_tariff = np.where((hours >= 7) & (hours <= 20), 0.28, 0.16)
+
+    # Data Center IT compute profile (diurnal AI/cloud workload fluctuation: 70% to 100%)
+    dc_load_kw = dc_it_cap_kw * \
+        np.where((hours >= 9) & (hours <= 22), 0.95, 0.75)
 
     # 1. Initialize PyPSA Network
     net = pypsa.Network()
     net.set_snapshots(snapshots)
 
-    # 2. Add Electricity and District Heat Buses
+    # 2. Add Electricity, District Heat, and Data Center Thermal Buses
     net.add("Bus", name="District_Elec_Bus", carrier="AC")
     net.add("Bus", name="District_Heat_Bus", carrier="heat")
 
-    # 3. Add Rooftop Solar PV Generator (Zero marginal cost)
+    # 3. Add Rooftop Solar PV Generator
     net.add(
         "Generator",
         name="Rooftop_PV",
@@ -58,13 +58,13 @@ def run_mes_optimization(
         marginal_cost=0.0,
     )
 
-    # 4. Add Grid Import & Export Connections
+    # 4. Add Grid Import & Base Building Electrical Load
     net.add(
         "Generator",
         name="Grid_Import",
         bus="District_Elec_Bus",
         carrier="grid",
-        p_nom=500.0,
+        p_nom=800.0,
         marginal_cost=grid_tariff,
     )
     net.add(
@@ -74,7 +74,27 @@ def run_mes_optimization(
         p_set=np.where((hours >= 8) & (hours <= 21), 65.0, 30.0),
     )
 
-    # 5. Add Sector-Coupling Heat Pump (Electricity -> Heat with dynamic COP)
+    # 5. Add Digital Infrastructure: Edge Data Center IT Load
+    net.add(
+        "Load",
+        name="Data_Center_IT_Load",
+        bus="District_Elec_Bus",
+        p_set=dc_load_kw,
+    )
+
+    # 6. Data Center Waste-Heat Recovery (75% of IT compute electricity recovered as heat)
+    if dc_waste_heat_recovery and dc_it_cap_kw > 0:
+        net.add(
+            "Generator",
+            name="DC_Waste_Heat_Recovery",
+            bus="District_Heat_Bus",
+            carrier="waste_heat",
+            p_nom=dc_it_cap_kw * 0.75,
+            p_max_pu=dc_load_kw / dc_it_cap_kw,
+            marginal_cost=0.005,  # Low heat-exchanger pumping OPEX
+        )
+
+    # 7. Add Sector-Coupling Air-Source Heat Pump
     net.add(
         "Link",
         name="Air_Source_Heat_Pump",
@@ -86,7 +106,7 @@ def run_mes_optimization(
         marginal_cost=0.01,
     )
 
-    # 6. Add Peak Backup Heater (Ensures feasibility during extreme cold)
+    # 8. Add Peak Backup Heater
     net.add(
         "Generator",
         name="Peak_Backup_Heater",
@@ -96,7 +116,7 @@ def run_mes_optimization(
         marginal_cost=0.22,
     )
 
-    # 7. Add Electrical Battery (BESS) & Thermal Hot Water Storage (TES)
+    # 9. Add Electrical Battery (BESS) & Thermal Hot Water Storage (TES)
     net.add(
         "Store",
         name="District_BESS",
@@ -113,10 +133,10 @@ def run_mes_optimization(
         carrier="tes",
         e_nom=tes_cap_kwh_th,
         e_cyclic=True,
-        standing_loss=0.005,  # 0.5% hourly thermal heat loss
+        standing_loss=0.005,
     )
 
-    # 8. Add Building Space Heating Demand
+    # 10. Add Building Space Heating Demand
     net.add(
         "Load",
         name="District_Heat_Demand",
@@ -124,17 +144,19 @@ def run_mes_optimization(
         p_set=heat_load,
     )
 
-    # 9. Solve the Linear Optimal Dispatch Problem
     net.optimize(solver_name="highs")
 
-    # 10. Compile Dispatch & Economic Summary
     total_cost_chf = float(net.objective)
     pv_used_kwh = float(net.generators_t.p["Rooftop_PV"].sum())
     grid_import_kwh = float(net.generators_t.p["Grid_Import"].sum())
-    hp_heat_kwh = float(-net.links_t.p1["Air_Source_Heat_Pump"].sum())
+    dc_heat_kwh = (
+        float(net.generators_t.p["DC_Waste_Heat_Recovery"].sum())
+        if dc_waste_heat_recovery and dc_it_cap_kw > 0
+        else 0.0
+    )
     total_heat_kwh = float(net.loads_t.p["District_Heat_Demand"].sum())
-    hp_share_pct = (hp_heat_kwh / total_heat_kwh *
-                    100.0) if total_heat_kwh > 0 else 0.0
+    dc_heat_share_pct = (dc_heat_kwh / total_heat_kwh *
+                         100.0) if total_heat_kwh > 0 else 0.0
 
     dispatch_df = pd.DataFrame(
         {
@@ -143,6 +165,13 @@ def run_mes_optimization(
             "cop": np.round(cop_series, 2),
             "grid_tariff": grid_tariff,
             "pv_gen_kw": np.round(net.generators_t.p["Rooftop_PV"].values, 2),
+            "dc_elec_kw": np.round(dc_load_kw, 2),
+            "dc_heat_rec_kw": np.round(
+                net.generators_t.p["DC_Waste_Heat_Recovery"].values
+                if dc_waste_heat_recovery and dc_it_cap_kw > 0
+                else np.zeros(len(snapshots)),
+                2,
+            ),
             "grid_import_kw": np.round(net.generators_t.p["Grid_Import"].values, 2),
             "hp_elec_in_kw": np.round(net.links_t.p0["Air_Source_Heat_Pump"].values, 2),
             "hp_heat_out_kw": np.round(-net.links_t.p1["Air_Source_Heat_Pump"].values, 2),
@@ -156,26 +185,10 @@ def run_mes_optimization(
         "network": net,
         "dispatch_df": dispatch_df,
         "summary": {
-            "mode": "AI_Forecast_Dispatch" if use_ai_forecast else "Oracle_Actual_Dispatch",
+            "mode": "DC_Heat_Coupled" if dc_waste_heat_recovery else "DC_Uncoupled_Baseline",
             "total_opex_chf": round(total_cost_chf, 2),
             "pv_utilized_kwh": round(pv_used_kwh, 1),
             "grid_import_kwh": round(grid_import_kwh, 1),
-            "heat_pump_share_pct": round(hp_share_pct, 1),
+            "dc_waste_heat_share_pct": round(dc_heat_share_pct, 1),
         },
     }
-
-
-if __name__ == "__main__":
-    from forecaster import generate_district_dataset, train_and_forecast
-
-    raw_df = generate_district_dataset()
-    forecast_out = train_and_forecast(raw_df, forecast_horizon=168)
-    f_df = forecast_out["forecast_df"]
-
-    # Compare AI-Driven Optimization vs. Perfect-Foresight Benchmark
-    ai_res = run_mes_optimization(f_df, use_ai_forecast=True)
-    oracle_res = run_mes_optimization(f_df, use_ai_forecast=False)
-
-    print("\n--- LESSON 2: SECTOR-COUPLED MES OPTIMIZATION RESULTS ---")
-    print("1. AI-Forecast Driven Dispatch:", ai_res["summary"])
-    print("2. Perfect-Foresight Benchmark:", oracle_res["summary"])

@@ -19,12 +19,20 @@ def run_full_pipeline():
     f_df = forecast_res["forecast_df"]
     print("  Forecast Metrics:", forecast_res["metrics"])
 
-    # Stage 2: Sector-Coupled PyPSA Optimization (Electricity + District Heat)
-    print("\n[Stage 2/3] Solving Sector-Coupled Multi-Energy Dispatch...")
-    ai_opt = run_mes_optimization(f_df, use_ai_forecast=True)
-    oracle_opt = run_mes_optimization(f_df, use_ai_forecast=False)
-    print("  AI-Forecast Dispatch Summary:", ai_opt["summary"])
-    print("  Oracle Benchmark Summary:    ", oracle_opt["summary"])
+    # Stage 2: Sector-Coupled PyPSA Optimization (Assessing Data Center Waste-Heat Coupling)
+    print("\n[Stage 2/3] Solving Sector-Coupled MES + Data Center Dispatch...")
+    coupled_opt = run_mes_optimization(
+        f_df, use_ai_forecast=True, dc_waste_heat_recovery=True)
+    uncoupled_opt = run_mes_optimization(
+        f_df, use_ai_forecast=True, dc_waste_heat_recovery=False)
+    savings_chf = round(
+        uncoupled_opt["summary"]["total_opex_chf"] -
+        coupled_opt["summary"]["total_opex_chf"], 2
+    )
+    print("  Coupled Data Center Summary:  ", coupled_opt["summary"])
+    print("  Uncoupled Baseline Summary:   ", uncoupled_opt["summary"])
+    print(
+        f"  --> SyDEF Digital Infrastructure Net Savings: {savings_chf} CHF / week")
 
     # Stage 3: AI Surrogate Model & Computational Speedup Benchmark
     print("\n[Stage 3/3] Training & Benchmarking Real-Time AI Surrogate...")
